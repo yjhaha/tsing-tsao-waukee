@@ -19,10 +19,19 @@ import { DeliveryAddress } from '@/lib/delivery/types'
 import { getDeliveryConfig } from '@/lib/delivery/config'
 import { haversineDistanceMiles, geocodeAddress } from '@/lib/delivery/haversine'
 import { getDeliveryQuote } from '@/lib/delivery/provider'
+import { DELIVERY_ENABLED } from '@/lib/featureFlags'
 
 export const runtime = 'nodejs'
 
 export async function POST(req: NextRequest) {
+  // Kill switch: never ask the provider for a quote while delivery is off.
+  if (!DELIVERY_ENABLED) {
+    return NextResponse.json(
+      { error: 'Delivery is temporarily unavailable. Please choose pickup.', code: 'UNAVAILABLE' },
+      { status: 422 },
+    )
+  }
+
   try {
     const body = await req.json()
     const { address, orderValueCents, sessionNonce } = body as {

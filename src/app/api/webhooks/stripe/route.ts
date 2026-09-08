@@ -5,6 +5,7 @@ import { buildOrderEmailHtml, buildOrderEmailText, OrderEmailItem } from '@/lib/
 import { saveOrder } from '@/lib/orderStore'
 import { createDelivery } from '@/lib/delivery/provider'
 import type { DeliveryAddress } from '@/lib/delivery/types'
+import { DELIVERY_ENABLED } from '@/lib/featureFlags'
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, {
   apiVersion: '2026-03-25.dahlia',
@@ -109,7 +110,12 @@ async function handleOrderConfirmation(session: Stripe.Checkout.Session) {
 
   const tipCents = meta.tip_cents ? parseInt(meta.tip_cents, 10) : 0
 
-  if (isDelivery && deliveryAddress && externalDeliveryId) {
+  // Kill switch: a checkout session created before delivery was disabled can
+  // still land here. Never dispatch (and never incur a provider charge) when
+  // delivery is off — the order is still recorded and emailed below.
+  if (isDelivery && !DELIVERY_ENABLED) {
+    console.warn(`[webhook] Delivery disabled — skipping dispatch for session ${session.id}`)
+  } else if (isDelivery && deliveryAddress && externalDeliveryId) {
     try {
       console.log(`[webhook] Dispatching delivery for session ${session.id}`)
       const dispatch = await createDelivery({

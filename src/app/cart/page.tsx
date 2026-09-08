@@ -7,6 +7,7 @@ import NavBar from '@/components/NavBar'
 import { useCart } from '@/context/CartContext'
 import type { DeliveryAddress, DeliveryQuote } from '@/lib/delivery/types'
 import { formatNextOpening } from '@/lib/businessHours'
+import { DELIVERY_ENABLED } from '@/lib/featureFlags'
 import {
   FaMapMarkerAlt,
   FaMotorcycle,
@@ -395,17 +396,19 @@ export default function CartPage() {
           >
             <FaShoppingBag className="text-xs" /> Pickup
           </button>
-          <button
-            type="button"
-            onClick={() => handleSetOrderMode('delivery')}
-            className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-semibold transition-colors ${
-              isDelivery
-                ? 'bg-brand-gold text-slate-900'
-                : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            <FaMotorcycle className="text-sm" /> Delivery
-          </button>
+          {DELIVERY_ENABLED && (
+            <button
+              type="button"
+              onClick={() => handleSetOrderMode('delivery')}
+              className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-semibold transition-colors ${
+                isDelivery
+                  ? 'bg-brand-gold text-slate-900'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <FaMotorcycle className="text-sm" /> Delivery
+            </button>
+          )}
         </div>
 
         {items.length === 0 ? (

@@ -8,6 +8,7 @@ import { useSearchParams } from 'next/navigation'
 import { FaSearchPlus, FaTimes, FaInfoCircle, FaFire } from 'react-icons/fa'
 import { useCart } from '@/context/CartContext'
 import type { OrderMode } from '@/context/CartContext'
+import { DELIVERY_ENABLED } from '@/lib/featureFlags'
 
 export interface MenuItemSize {
   name: string
@@ -325,15 +326,17 @@ export default function MenuList({ categories }: { categories: MenuCategory[] })
             >
               Pickup
             </button>
-            <button
-              type="button"
-              onClick={() => setOrderMode('delivery')}
-              className={`flex-1 py-2 rounded-lg text-sm font-semibold transition-all duration-150 ${
-                orderMode === 'delivery' ? 'bg-brand-gold text-slate-900 shadow-sm' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Delivery
-            </button>
+            {DELIVERY_ENABLED && (
+              <button
+                type="button"
+                onClick={() => setOrderMode('delivery')}
+                className={`flex-1 py-2 rounded-lg text-sm font-semibold transition-all duration-150 ${
+                  orderMode === 'delivery' ? 'bg-brand-gold text-slate-900 shadow-sm' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Delivery
+              </button>
+            )}
           </div>
         </div>
 

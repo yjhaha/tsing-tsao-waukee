@@ -5,6 +5,7 @@ import MostOrderedCarousel from '@/components/MostOrderedCarousel'
 import OpenStatus from '@/components/OpenStatus'
 import { FaUtensils, FaPhone, FaMapMarkerAlt } from 'react-icons/fa'
 import { RESTAURANT_PHONE_TEL_HREF } from '@/lib/restaurant'
+import { DELIVERY_ENABLED } from '@/lib/featureFlags'
 
 const COLLAGE = [
   { src: '/images/menu/sesame_chicken.jpg', alt: 'Sesame Chicken' },
@@ -48,7 +49,9 @@ export default function HomePage() {
                 </a>
               </div>
               <Link href="/menu?mode=pickup" className="hero-btn w-full">ORDER PICKUP</Link>
-              <Link href="/menu?mode=delivery" className="hero-btn w-full">ORDER DELIVERY</Link>
+              {DELIVERY_ENABLED && (
+                <Link href="/menu?mode=delivery" className="hero-btn w-full">ORDER DELIVERY</Link>
+              )}
             </div>
           </div>
         </aside>
@@ -73,7 +76,9 @@ export default function HomePage() {
                   </a>
                 </div>
                 <Link href="/menu?mode=pickup" className="hero-btn w-full text-sm">ORDER PICKUP</Link>
-                <Link href="/menu?mode=delivery" className="hero-btn w-full text-sm">ORDER DELIVERY</Link>
+                {DELIVERY_ENABLED && (
+                  <Link href="/menu?mode=delivery" className="hero-btn w-full text-sm">ORDER DELIVERY</Link>
+                )}
               </div>
               <div className="pb-2" />
             </div>

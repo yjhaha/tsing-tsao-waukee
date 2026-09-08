@@ -3,6 +3,7 @@
 import { createContext, useContext, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { DeliveryAddress, DeliveryQuote } from '@/lib/delivery/types'
+import { DELIVERY_ENABLED } from '@/lib/featureFlags'
 
 export interface CartItem {
   id: string
@@ -44,7 +45,15 @@ const CartContext = createContext<CartContextType | null>(null)
 
 export function CartProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<CartItem[]>([])
-  const [orderMode, setOrderMode] = useState<OrderMode>('pickup')
+  const [orderMode, setOrderModeState] = useState<OrderMode>('pickup')
+
+  // Central guard: every entry point (menu toggle, cart toggle, ?mode=delivery
+  // landing link) routes through here, so disabling delivery in one place is
+  // enough to keep it off everywhere.
+  function setOrderMode(mode: OrderMode) {
+    if (mode === 'delivery' && !DELIVERY_ENABLED) return
+    setOrderModeState(mode)
+  }
   const [deliveryAddress, setDeliveryAddress] = useState<DeliveryAddress | null>(null)
   const [deliveryQuote, setDeliveryQuote] = useState<DeliveryQuote | null>(null)
   const [tipCents, setTipCents] = useState<number>(0)

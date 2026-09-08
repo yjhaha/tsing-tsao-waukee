@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import Stripe from 'stripe'
 import type { DeliveryAddress, DeliveryQuote } from '@/lib/delivery/types'
 import { getStoreStatus } from '@/lib/storeStatus'
+import { DELIVERY_ENABLED } from '@/lib/featureFlags'
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, {
   apiVersion: '2026-03-25.dahlia',
@@ -58,6 +59,10 @@ export async function POST(req: NextRequest) {
     }
 
     const isDelivery = orderMode === 'delivery'
+
+    if (isDelivery && !DELIVERY_ENABLED) {
+      return NextResponse.json({ error: 'Delivery is temporarily unavailable. Please choose pickup.' }, { status: 422 })
+    }
 
     // Validate delivery prerequisites
     if (isDelivery && (!deliveryAddress || !deliveryQuote)) {
