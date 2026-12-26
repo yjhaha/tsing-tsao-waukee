@@ -31,6 +31,14 @@ interface Order {
   deliveryStatus?: string
 }
 
+interface PaymentHistory {
+  shortId: string
+  createdAt: number
+  orderType: string
+  amountTotal: number
+  items: { name: string; quantity: number }[]
+}
+
 interface OrderItem {
   name: string
   quantity: number
@@ -265,9 +273,6 @@ function fmt(cents: number) {
 
 // Slow-poll windows in America/Chicago time (start hour inclusive, end exclusive).
 // Used to reduce Upstash Redis request volume during predictable lulls.
-// Each /api/orders poll costs ~3 Redis reads after the MGET fix, so 10s polling
-// runs ~26K reads/day per tablet during open hours. The 2–4pm CT window is the
-// dead zone between lunch and dinner where slower polling has no UX cost.
 const SLOW_POLL_WINDOWS_CT: Array<readonly [number, number]> = [
   [14, 16], // 2pm–4pm CT
 ]
@@ -283,6 +288,8 @@ function getPollIntervalMs(): number {
     }),
     10,
   )
+  // Keep checking for scheduled orders overnight without running at rush-hour speed.
+  if (ctHour >= 22 || ctHour < 10) return 60_000
   const inSlowWindow = SLOW_POLL_WINDOWS_CT.some(([start, end]) => ctHour >= start && ctHour < end)
   return inSlowWindow ? SLOW_POLL_MS : FAST_POLL_MS
 }
@@ -612,6 +619,7 @@ function StoreStatusPanel({
   status,
   busy,
   error,
+  onRetry,
   onCloseToday,
   onCloseCustom,
   onReopen,
@@ -620,6 +628,7 @@ function StoreStatusPanel({
   status: StoreStatus | null
   busy: boolean
   error: string | null
+  onRetry: () => void
   onCloseToday: () => void
   onCloseCustom: (reason: string, until: string) => void
   onReopen: () => void
@@ -629,7 +638,18 @@ function StoreStatusPanel({
   const [reason, setReason] = useState('')
   const [until, setUntil] = useState('')
 
-  if (!status) return null
+  if (!status) {
+    return (
+      <div className={`mx-4 mt-3 rounded-xl border px-4 py-3 flex items-center justify-between gap-3 ${t.card}`}>
+        <div role="status">
+          <p className={`text-sm font-semibold ${t.cardTitle}`}>{error ? 'Store status unavailable' : 'Checking store status…'}</p>
+          {error && <p className={`text-sm ${t.errorText}`}>{error}</p>}
+        </div>
+        {error && <button type="button" onClick={onRetry} disabled={busy}
+          className={`rounded-lg px-4 py-2 text-sm font-semibold ${t.btnReopen}`}>Retry</button>}
+      </div>
+    )
+  }
 
   const isOverride = !!status.override
 
@@ -725,6 +745,12 @@ function KitchenDisplay({
 }) {
   const t = tokens(theme)
   const [orders, setOrders] = useState<Order[]>([])
+  const [history, setHistory] = useState<PaymentHistory[]>([])
+  const [orderWarning, setOrderWarning] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const statusRequest = useRef(0)
+  const saving = useRef(false)
+  const lastStatusCheck = useRef(0)
   // Optimistic overrides — applied immediately on button tap, cleared on next poll
   const [overrides, setOverrides] = useState<Record<string, OrderStatus>>({})
   const [storeStatus, setStoreStatus] = useState<StoreStatus | null>(null)
@@ -741,16 +767,25 @@ function KitchenDisplay({
 
   const fetchOrders = useCallback(async () => {
     try {
-      const res = await fetch(`/api/orders?pin=${encodeURIComponent(PIN)}`)
-      if (!res.ok) return
-      const { orders: fetched }: { orders: Order[] } = await res.json()
+      const res = await fetch(`/api/orders?pin=${encodeURIComponent(PIN)}`, { cache: 'no-store' })
+      if (!res.ok) throw new Error('Orders unavailable')
+      const { orders: fetched, history: payments, storeAvailable, stripeAvailable }: {
+        orders: Order[]
+        history: PaymentHistory[]
+        storeAvailable: boolean
+        stripeAvailable: boolean
+      } = await res.json()
+      setOrderWarning(!storeAvailable
+        ? 'Saved order statuses may be missing. Check recent Stripe payments against prepared tickets before making food.'
+        : !stripeAvailable ? 'Stripe is unavailable. Some paid orders may be missing.' : null)
+      if (stripeAvailable && payments) setHistory(payments)
 
       const newOnes: string[] = []
       fetched.forEach(o => {
         if (!knownIds.current.has(o.sessionId)) {
           knownIds.current.add(o.sessionId)
           // Only alert for genuinely new orders (not already-ready ones loaded on first poll)
-          if (!firstLoad.current && o.status !== 'ready') {
+          if (!firstLoad.current && o.status !== 'ready' && o.createdAt >= Date.now() / 1000 - 86400) {
             newOnes.push(o.sessionId)
           }
         }
@@ -766,28 +801,46 @@ function KitchenDisplay({
         }
       }
 
-      setOrders(fetched)
+      // A Stripe payment has no kitchen status. Keep the last confirmed state
+      // during an outage so completed tickets do not return to the active queue.
+      setOrders(previous => {
+        if (storeAvailable && stripeAvailable) return fetched
+        const byId = new Map(previous.map(o => [o.sessionId, o]))
+        for (const order of fetched) {
+          if (storeAvailable || !byId.has(order.sessionId)) byId.set(order.sessionId, order)
+        }
+        return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt)
+      })
       // Clear optimistic overrides — Redis is now the source of truth
       setOverrides({})
       setLastUpdated(new Date())
-      const nextIntervalSec = getPollIntervalMs() / 1000
-      countdownRef.current = nextIntervalSec
-      setCountdown(nextIntervalSec)
       firstLoad.current = false
     } catch {
-      // network error — retry next cycle
+      setOrderWarning('Orders could not refresh. Check Stripe for recent payments. Retrying automatically.')
     }
   }, [])
 
   const fetchStoreStatus = useCallback(async () => {
+    if (saving.current) return
+    const request = ++statusRequest.current
     try {
       const res = await fetch('/api/store-status', { cache: 'no-store' })
-      if (!res.ok) return
-      setStoreStatus(await res.json())
-    } catch { /* network error — retry next cycle */ }
+      if (!res.ok) throw new Error('Status unavailable')
+      const data = await res.json()
+      if (request !== statusRequest.current) return
+      setStoreStatus(data)
+      setStoreStatusError(null)
+      lastStatusCheck.current = Date.now()
+    } catch {
+      if (request !== statusRequest.current) return
+      setStoreStatus(null)
+      setStoreStatusError('Cannot verify whether orders are enabled. Retrying automatically.')
+    }
   }, [])
 
   async function postStoreStatus(body: Record<string, unknown>) {
+    saving.current = true
+    ++statusRequest.current
     setStoreStatusBusy(true)
     setStoreStatusError(null)
     try {
@@ -797,14 +850,19 @@ function KitchenDisplay({
         body: JSON.stringify({ pin: PIN, ...body }),
       })
       const data = await res.json()
-      if (!res.ok) {
-        setStoreStatusError(data.error === 'invalid_until' ? 'Reopen time must be in the future.' : 'Failed to update store status.')
+      if (data.error === 'invalid_until') {
+        setStoreStatusError('Reopen time must be in the future.')
         return
       }
+      if (!res.ok) throw new Error('Status update failed')
       setStoreStatus(data)
+      lastStatusCheck.current = Date.now()
     } catch {
-      setStoreStatusError('Failed to update store status — check your connection.')
+      setStoreStatus(null)
+      setStoreStatusError('Could not confirm the change. Retry to check the current status.')
+      lastStatusCheck.current = 0
     } finally {
+      saving.current = false
       setStoreStatusBusy(false)
     }
   }
@@ -826,9 +884,14 @@ function KitchenDisplay({
     let cancelled = false
 
     const tick = async () => {
-      await Promise.all([fetchOrders(), fetchStoreStatus()])
+      // Status is refreshed immediately on edits. Avoid a separate Redis
+      // read on every order poll when nothing has changed.
+      await Promise.all([fetchOrders(), Date.now() - lastStatusCheck.current >= 60_000 && fetchStoreStatus()])
       if (cancelled) return
-      timer = setTimeout(tick, getPollIntervalMs())
+      const interval = getPollIntervalMs()
+      countdownRef.current = interval / 1000
+      setCountdown(countdownRef.current)
+      timer = setTimeout(tick, interval)
     }
     tick()
 
@@ -864,6 +927,7 @@ function KitchenDisplay({
   // didn't persist — without this, the card would briefly look like it updated
   // and then flip back on the next poll, looking like nothing happened.
   function clearOverride(id: string) {
+    setActionError('Could not save the order status. Check the ticket and try again.')
     setOverrides(prev => {
       const next = { ...prev }
       delete next[id]
@@ -872,6 +936,7 @@ function KitchenDisplay({
   }
 
   async function markReady(id: string) {
+    setActionError(null)
     setOverrides(prev => ({ ...prev, [id]: 'ready' }))
     try {
       const res = await fetch(`/api/orders/${id}/ready`, {
@@ -890,6 +955,7 @@ function KitchenDisplay({
   }
 
   async function markActive(id: string) {
+    setActionError(null)
     setOverrides(prev => ({ ...prev, [id]: 'active' }))
     try {
       const res = await fetch(`/api/orders/${id}/status`, {
@@ -907,6 +973,9 @@ function KitchenDisplay({
     }
   }
 
+  // The last good kitchen snapshot can overlap the payment fallback.
+  const tickets = new Set(orders.map(o => o.sessionId.slice(-6).toUpperCase() + o.createdAt))
+  const historyOnly = history.filter(h => !tickets.has(h.shortId + h.createdAt))
   const active = orders.filter(o => getStatus(o.sessionId) !== 'ready')
   const done = orders.filter(o => getStatus(o.sessionId) === 'ready')
   const deliveryCount = active.filter(o => o.orderType === 'delivery').length
@@ -968,15 +1037,19 @@ function KitchenDisplay({
         status={storeStatus}
         busy={storeStatusBusy}
         error={storeStatusError}
+        onRetry={fetchStoreStatus}
         onCloseToday={closeForToday}
         onCloseCustom={closeCustom}
         onReopen={reopenStore}
       />
 
       <div className="p-4 max-w-5xl mx-auto">
-        {active.length === 0 && done.length === 0 && (
+        {orderWarning && <p role="alert" className={`mb-4 text-sm font-medium ${t.errorText}`}>{orderWarning}</p>}
+        {actionError && <p role="alert" className={`mb-4 text-sm font-medium ${t.errorText}`}>{actionError}</p>}
+        {!lastUpdated && !orderWarning && <p role="status">Loading orders…</p>}
+        {lastUpdated && !orderWarning && !orders.length && !history.length && (
           <div className="flex flex-col items-center justify-center py-24 gap-3">
-            <p className={`text-lg ${t.muted}`}>No orders in the last 24 hours</p>
+            <p className={`text-lg ${t.muted}`}>No recent orders</p>
             <p className={`text-sm ${t.subtle}`}>Orders will appear here automatically</p>
           </div>
         )}
@@ -1014,6 +1087,24 @@ function KitchenDisplay({
               ))}
             </div>
           </>
+        )}
+
+        {historyOnly.length > 0 && (
+          <section className="mt-6">
+            <h2 className={`text-xs font-semibold uppercase tracking-widest ${t.completedLabel}`}>Payment history ({historyOnly.length})</h2>
+            <p className={`text-sm mt-1 mb-3 ${t.muted}`}>Older paid orders without a saved kitchen ticket. Pickup status is unknown.</p>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {historyOnly.map(h => (
+                <div key={h.shortId + h.createdAt} className={`rounded-xl border p-4 text-sm ${t.card}`}>
+                  <div className="flex justify-between gap-2 font-semibold">
+                    <span>#{h.shortId} · {h.orderType}</span><span>{fmt(h.amountTotal)}</span>
+                  </div>
+                  <p className={`mb-2 ${t.muted}`}>{fmtDateTime(new Date(h.createdAt * 1000).toISOString())}</p>
+                  {h.items.map((item, i) => <p key={i}>{item.quantity}× {item.name}</p>)}
+                </div>
+              ))}
+            </div>
+          </section>
         )}
       </div>
     </div>

@@ -52,10 +52,19 @@ export async function saveOrder(order: Omit<KitchenOrder, 'status'> & { status?:
 export async function getOrders(): Promise<KitchenOrder[]> {
   const ids = await redis.zrange(ORDERS_SET, 0, 49, { rev: true }) as string[]
   if (!ids.length) return []
-  // One MGET instead of N individual GETs — was the dominant driver of
-  // Upstash request volume from kitchen polling (~50 reqs/poll → 1).
-  const orders = await redis.mget<(KitchenOrder | null)[]>(...ids.map(orderKey))
-  return orders.filter(Boolean) as KitchenOrder[]
+  // Read the authoritative status keys alongside the orders in one command.
+  const rows = await redis.mget<(KitchenOrder | string | null)[]>(
+    ...ids.map(orderKey), ...ids.map(statusKey),
+  )
+  const orders: KitchenOrder[] = []
+  ids.forEach((_, i) => {
+    const order = rows[i]
+    if (!order || typeof order === 'string') return
+    const status = rows[ids.length + i]
+    if (status === 'ready' || status === 'active' || status === 'new') order.status = status
+    orders.push(order)
+  })
+  return orders
 }
 
 export async function getOrder(sessionId: string): Promise<KitchenOrder | undefined> {

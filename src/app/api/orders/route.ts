@@ -16,52 +16,65 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
 
-  const since = Math.floor(Date.now() / 1000) - 86400 // last 24 h
-
-  // ── 1. Pull from Redis store (populated by webhook). If Redis is unhealthy,
-  //       continue with an empty store list — the Stripe fallback below is the
-  //       safety net that ensures the kitchen never goes blind on paid orders.
+  const now = Math.floor(Date.now() / 1000)
+  const day = 86400
   let storeOrders: KitchenOrder[] = []
+  let storeAvailable = true
+  let stripeAvailable = true
   try {
     storeOrders = await getOrders()
   } catch (err) {
-    console.error('[orders] Redis getOrders failed; falling back to Stripe-only view:', err)
+    storeAvailable = false
+    console.error('[orders] Could not load saved orders:', err)
   }
-  const storeIds = new Set(storeOrders.map(o => o.sessionId))
 
-  // ── 2. Always fetch from Stripe so paid orders are visible even when the
-  //       webhook (or Redis) failed at the time of payment.
-  const stripeOnlyOrders: KitchenOrder[] = []
+  const storeIds = new Set(storeOrders.map(o => o.sessionId))
+  const stripeOnly: KitchenOrder[] = []
+  const history = []
   try {
+    // Fill gaps in the same 30-day window as Redis. Only recent payments
+    // may enter the live queue. Stripe cannot tell us who picked up an order.
     const sessions = await stripe.checkout.sessions.list({
       limit: 50,
+      status: 'complete',
       expand: ['data.line_items'],
-      created: { gte: since },
+      created: { gte: now - (storeOrders.length < 50 ? 30 : 1) * day },
     })
 
     for (const s of sessions.data) {
-      if (s.payment_status !== 'paid') continue
-      if (storeIds.has(s.id)) continue // already in store
-      stripeOnlyOrders.push(sessionToKitchenOrder(s))
+      if (s.payment_status !== 'paid' || storeIds.has(s.id)) continue
+      if (s.created >= now - day) {
+        stripeOnly.push(sessionToKitchenOrder(s))
+      } else if (s.metadata?.order_type === 'pickup' || s.metadata?.order_type === 'delivery') {
+        // No contact details, fulfillment actions or alerts for historical payments.
+        history.push({
+          shortId: s.id.slice(-6).toUpperCase(),
+          createdAt: s.created,
+          amountTotal: s.amount_total ?? 0,
+          orderType: s.metadata.order_type,
+          items: sessionToKitchenOrder(s).items.map(({ name, quantity }) => ({ name, quantity })),
+        })
+      }
     }
   } catch (err) {
+    stripeAvailable = false
     console.error('[orders] Stripe fallback fetch failed:', err)
-    // If both Redis and Stripe failed, return whatever we got from Redis (possibly empty).
-    if (storeOrders.length === 0) {
-      return NextResponse.json({ orders: [], error: 'upstream_unavailable' }, { status: 503 })
+    if (!storeAvailable) {
+      return NextResponse.json({ error: 'upstream_unavailable' }, { status: 503 })
     }
   }
 
-  // Merge: store orders first (they have richer data), then any Stripe-only extras
-  const allOrders = [...storeOrders, ...stripeOnlyOrders]
-  allOrders.sort((a, b) => b.createdAt - a.createdAt)
-
-  // Overlay the dedicated status keys on top — best-effort, won't fail the response
-  try {
-    await overlayStatuses(allOrders)
-  } catch (err) {
-    console.error('[orders] overlayStatuses failed; serving without status overlay:', err)
+  if (storeAvailable && stripeOnly.length) {
+    try {
+      await overlayStatuses(stripeOnly)
+    } catch (err) {
+      storeAvailable = false
+      console.error('[orders] Could not verify fallback order status:', err)
+    }
   }
 
-  return NextResponse.json({ orders: allOrders })
+  const orders = [...storeOrders, ...stripeOnly].sort((a, b) => b.createdAt - a.createdAt)
+  return NextResponse.json({ orders, history, storeAvailable, stripeAvailable }, {
+    headers: { 'Cache-Control': 'private, no-store' },
+  })
 }

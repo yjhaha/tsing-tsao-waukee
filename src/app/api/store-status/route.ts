@@ -7,8 +7,12 @@ export const dynamic = 'force-dynamic'
 const MAX_REASON_LENGTH = 200
 
 export async function GET() {
-  const status = await getStoreStatus()
-  return NextResponse.json(status)
+  try {
+    return NextResponse.json(await getStoreStatus(), { headers: { 'Cache-Control': 'no-store' } })
+  } catch (err) {
+    console.error('[store-status] Could not confirm store status:', err)
+    return NextResponse.json({ error: 'status_unavailable' }, { status: 503 })
+  }
 }
 
 export async function POST(req: NextRequest) {
@@ -17,15 +21,13 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
 
-  const closed = body.closed === true
-
-  if (!closed) {
-    await clearClosureOverride()
-    return NextResponse.json(await getStoreStatus())
+  if (typeof body.closed !== 'boolean') {
+    return NextResponse.json({ error: 'invalid_status' }, { status: 400 })
   }
+  const closed = body.closed
 
   let until: string | null = null
-  if (body.until) {
+  if (closed && body.until) {
     const parsed = new Date(body.until)
     if (isNaN(parsed.getTime()) || parsed.getTime() <= Date.now()) {
       return NextResponse.json({ error: 'invalid_until' }, { status: 400 })
@@ -38,6 +40,12 @@ export async function POST(req: NextRequest) {
     reason = body.reason.trim().slice(0, MAX_REASON_LENGTH)
   }
 
-  await setClosureOverride(reason, until)
-  return NextResponse.json(await getStoreStatus())
+  try {
+    if (closed) await setClosureOverride(reason, until)
+    else await clearClosureOverride()
+    return await GET()
+  } catch (err) {
+    console.error('[store-status] Could not save store status:', err)
+    return NextResponse.json({ error: 'status_unavailable' }, { status: 503 })
+  }
 }
